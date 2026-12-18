@@ -18,7 +18,7 @@
     "windows": {
       "./target/release/effectcraft.exe": {
         "file": "effectcraft.exe",
-        "sha256": "0f0c3f98aa7eee91302042fed9655463d48e312b0dc0f6369321b534166c6483"
+        "sha256": "cea171e53db4873d3efaca4b41dafacda5da197e490ecd6c895dacd9996ccada"
       }
     }
   },
