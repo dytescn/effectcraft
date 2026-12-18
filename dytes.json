@@ -1,0 +1,25 @@
+{
+  "name": "effectcraft",
+  "uuid": "9b494003-300c-41b2-914d-2723208ddb1e",
+  "version": "0.26.0",
+  "description": "EffectCraft: An open-source motion graphics and compositing tool written from scratch in pure Rust",
+  "keywords": [
+    "design_soft",
+    "effectcraft"
+  ],
+  "author": "funxdata",
+  "type": "design_soft",
+  "license": "MIT OR Apache-2.0",
+  "exports": {},
+  "platform-exports": {
+    "windows": {
+      "./target/release/effectcraft.exe": "effectcraft.exe"
+    },
+    "linux": {
+      "./target/release/effectcraft": "effectcraft.bin"
+    },
+    "macos": {
+      "./target/release/effectcraft": "effectcraft.app"
+    }
+  }
+}
