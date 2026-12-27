@@ -11,6 +11,8 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let add = b_p(p, "add").unwrap_or(false);
     let toggle = b_p(p, "toggle").unwrap_or(false);
+    // The script `selected` setter changes one layer only and leaves the selected property rows alone.
+    let keep_properties = b_p(p, "keepProperties").unwrap_or(false);
     if (toggle || add) && ids.is_empty() {
         // Nothing named to add or toggle (a box released over keyframes only): the selection,
         // property rows included, stays as it is.
@@ -25,7 +27,14 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
                 None => next.push(id),
             }
         }
-        select_layers(&mut s.state, next);
+        if keep_properties {
+            // Rows (and mask points) of a layer the toggle deselects still go with it.
+            s.state.selected_props.retain(|(l, _)| next.contains(l));
+            s.state.selected_vertices.retain(|v| next.contains(&v.layer));
+            s.state.selected_layers = next;
+        } else {
+            select_layers(&mut s.state, next);
+        }
     } else {
         select_only(&mut s.state, ids);
     }
@@ -66,7 +75,8 @@ pub(crate) fn select_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
 
 // Return the existing anchor and the next selectable index (not the boundary fallback).
 fn layer_step(comp: &Comp, selected: &[LayerId], add: bool, dir: i64) -> (Option<(usize, LayerId)>, Option<usize>) {
-    let mut placed = selected.iter().filter_map(|id| comp.layers.iter().position(|l| l.id == *id).map(|i| (i, *id)));
+    let position = crate::doc_state::layer_positions(comp, if add { selected.len() } else { 1 });
+    let mut placed = selected.iter().filter_map(|id| position(*id).map(|i| (i, *id)));
     // A plain step goes on from the first selected layer. Extending grows the end it steps from:
     // the lowest selected layer going down, the topmost going up.
     let from = match (add, dir > 0) {

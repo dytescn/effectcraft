@@ -198,7 +198,7 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     let (rev, current) = thumbnail_key(app, ctx, it, t);
     let cached: Option<Thumb> = ctx.data(|d| d.get_temp(key));
     let mut tex = cached.as_ref().map(|Thumb(_, t)| t.clone());
-    let have = cached.as_ref().map(|Thumb(r, _)| *r);
+    let mut have = cached.as_ref().map(|Thumb(r, _)| *r);
     // A finished render: upload it.
     let pending: Option<PendingThumb> = ctx.data(|d| d.get_temp(pkey));
     if let Some(PendingThumb(prev, slot)) = &pending {
@@ -212,9 +212,9 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
                     d.remove::<PendingThumb>(pkey);
                 });
                 tex = Some(t);
-                if *prev == rev {
-                    return tex;
-                }
+                // The check below is of what shows now, this render: the key may have gone back
+                // to the thumbnail it replaced, which must then be rendered again.
+                have = Some(*prev);
             }
             Some(None) => {
                 ctx.data_mut(|d| d.remove::<PendingThumb>(pkey));
@@ -235,10 +235,8 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     let slot: ThumbSlot = Arc::default();
     if cfg!(target_arch = "wasm32") {
         *slot.lock().ok()? = Some(job());
-    } else {
-        if !spawn_thumb_worker(ctx, job, slot.clone()) {
-            return tex;
-        }
+    } else if !spawn_thumb_worker(ctx, job, slot.clone()) {
+        return tex;
     }
     ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(rev, slot)));
     ctx.request_repaint();
@@ -420,6 +418,10 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
 /// Match names and dependency status, retain folder ancestors, and expand them while filtering.
 /// Iterative traversal bounds cyclic document trees and builds each folder's child list once.
 pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
+    visible_rows_by(app, |kids| sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc))
+}
+
+fn visible_rows_by(app: &EffectcraftApp, mut sort: impl FnMut(&mut [&Item])) -> Vec<(ItemId, usize)> {
     let project = &app.session.project;
     let q = app.ui.project_search.to_lowercase();
     let filtered = !q.is_empty() || app.ui.project_status != crate::state::ProjectStatus::All;
@@ -439,10 +441,13 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
     for item in project.items.values() {
         children.entry(item.parent).or_default().push(item);
     }
-    for kids in children.values_mut() {
-        sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc);
-    }
-    let mut pending: Vec<_> = children.get(&None).into_iter().flatten().rev().map(|i| (*i, 0usize)).collect();
+    // Size sorting reads the filesystem. Only visit sibling lists we will display.
+    let mut siblings = |parent| {
+        let mut kids = children.remove(&parent).unwrap_or_default();
+        sort(&mut kids);
+        kids.into_iter().rev()
+    };
+    let mut pending: Vec<_> = siblings(None).map(|i| (i, 0usize)).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     while let Some((item, depth)) = pending.pop() {
@@ -451,7 +456,7 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
         }
         rows.push((item.id, depth));
         if item.is_folder() && (filtered || app.ui.project_open_folders.contains(&item.id.0)) {
-            pending.extend(children.get(&Some(item.id)).into_iter().flatten().rev().map(|i| (*i, depth.saturating_add(1))));
+            pending.extend(siblings(Some(item.id)).map(|i| (i, depth.saturating_add(1))));
         }
     }
     rows
@@ -563,8 +568,13 @@ fn details_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             let fps = it.frame_rate().map(|r| r.as_f64()).unwrap_or(30.0);
             lines.push(format!("Δ {}, {:.2} fps", fmt_dur(d.seconds(), fps), fps));
         }
+        // The codec, and the Dolby Vision configuration a movie carries on the same line: the
+        // header has room for three.
         if let ItemKind::Footage(f) = &it.kind {
-            lines.push(f.codec.clone());
+            lines.push(match &f.dolby_vision {
+                Some(dv) => format!("{}, {}", f.codec, effectcraft_engine::project::dolby_vision::captioned(dv, |base| crate::i18n::tr(base).to_owned())),
+                None => f.codec.clone(),
+            });
         }
         for (i, l) in lines.iter().enumerate() {
             let r = widgets::text_fit(p, pos2(tx, thumb.min.y + 22.0 + 13.0 * i as f32), Align2::LEFT_CENTER, l, Tokens::ui(11.0), max_w, t.text_dim);
@@ -1869,6 +1879,65 @@ mod tests {
         app.session.execute("file.closeProject", serde_json::json!({})).unwrap();
     }
 
+    /// A render that lands after the item's key went back to the thumbnail it replaces leaves
+    /// that thumbnail to be rendered again in the same frame, so the panel doesn't show the
+    /// landed picture under the key it replaced. Converted HLG footage's key follows the Working
+    /// Gamma, and a comp's its current time.
+    #[test]
+    fn a_render_landing_after_the_key_went_back_renders_the_replaced_thumbnail_again() {
+        use effectcraft_engine::project::ColorSpace;
+        let mut s = effectcraft_engine::Session::default();
+        let footage = Footage {
+            path: "/hlg.mov".into(),
+            has_video: true,
+            width: 8,
+            height: 6,
+            color_profile: Some(ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let hlg = Arc::make_mut(&mut s.project).add_item("hlg.mov", Label::Aqua, None, ItemKind::Footage(footage));
+        let mut app = EffectcraftApp::new(s);
+        let comp = ItemId(app.session.execute("comp.new", json!({"name": "C", "width": 8, "height": 6, "duration": 4})).unwrap()["comp"].as_u64().unwrap());
+        // Each item, with an edit that moves its key away (`true`) and back (`false`).
+        let gamma = |app: &mut EffectcraftApp, away: bool| {
+            app.session.execute("file.projectSettings", json!({"workingGamma": if away { 2.4 } else { 2.2 }})).unwrap();
+        };
+        let time = |app: &mut EffectcraftApp, away: bool| app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(if away { 1.0 } else { 0.0 }));
+        let edits: [(ItemId, &str, &dyn Fn(&mut EffectcraftApp, bool)); 2] = [(hlg, "converted HLG", &gamma), (comp, "a comp", &time)];
+        for (item, what, edit) in edits {
+            let ctx = egui::Context::default();
+            let it = app.session.project.item(item).unwrap().clone();
+            let (key, pkey, kkey) =
+                (egui::Id::unique(("proj-thumb", item.0)), egui::Id::unique(("proj-thumb-pending", item.0)), egui::Id::unique(("proj-thumb-key", item.0)));
+            // The key worked out again, as once its throttle has passed.
+            let key_now = |app: &EffectcraftApp| {
+                ctx.data_mut(|d| d.remove::<ThumbKey>(kkey));
+                thumbnail_key(app, &ctx, &it, app.session.state.times.get(&item).copied().unwrap_or_default()).0
+            };
+            edit(&mut app, false);
+            let b = key_now(&app);
+            let tex = ctx.load_texture("b", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, Thumb(b, tex)));
+            edit(&mut app, true);
+            let c = key_now(&app);
+            assert_ne!(c, b, "{what}: the edit kept the key");
+            // C's render, which lands once the key is back at B.
+            let landed = Arc::new(Mutex::new(Some(Some((1, 1, vec![0; 4])))));
+            ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(c, landed)));
+            edit(&mut app, false);
+            assert_eq!(key_now(&app), b, "{what}: the key didn't go back");
+            thumbnail(&app, &ctx, &it);
+            assert_eq!(ctx.data(|d| d.get_temp::<Thumb>(key)).map(|Thumb(k, _)| k), Some(c), "{what}: the landed render isn't kept");
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).map(|PendingThumb(k, _)| k),
+                Some(b),
+                "{what}: the thumbnail the landed render replaced isn't rendered again"
+            );
+        }
+        app.session.execute("file.closeProject", json!({})).unwrap();
+    }
+
     /// Long names show in full: the Name column fits them (it stopped at 260 points with "…")
     /// up to the panel's width less the Label column and, while optional columns show, room for
     /// them; a width the user dragged wins.
@@ -2020,6 +2089,39 @@ mod availability_filter_tests {
     use super::*;
     use crate::state::ProjectStatus;
     use effectcraft_engine::project::{Footage, Proxy};
+
+    #[test]
+    fn size_sort_reads_only_reached_folders() {
+        let mut s = effectcraft_engine::Session::default();
+        let p = Arc::make_mut(&mut s.project);
+        let folder = p.add_item("Shots", Label::None, None, ItemKind::Folder);
+        let cycle = p.add_item("Cycle", Label::None, None, ItemKind::Folder);
+        p.item_mut(cycle).unwrap().parent = Some(cycle);
+        let mut plate = |parent| p.add_item("Plate", Label::None, Some(parent), ItemKind::Footage(Footage::default()));
+        let (a, b) = (plate(folder), plate(folder));
+        plate(cycle);
+        let mut app = EffectcraftApp::new(s);
+        let rows = |app: &EffectcraftApp, size| {
+            let mut reads = Vec::new();
+            let rows = visible_rows_by(app, |kids| {
+                sort_by_size(kids, false, |item| {
+                    if item.is_folder() {
+                        return None;
+                    }
+                    reads.push(item.id);
+                    if item.id == a { size } else { Some(10) }
+                });
+            });
+            reads.sort();
+            (rows, reads)
+        };
+        assert_eq!(rows(&app, None), (vec![(folder, 0)], vec![]));
+        app.ui.project_open_folders.insert(folder.0);
+        assert_eq!(rows(&app, Some(20)), (vec![(folder, 0), (b, 1), (a, 1)], vec![a, b]));
+        app.ui.project_open_folders.clear();
+        app.ui.project_search = "plate".into();
+        assert_eq!(rows(&app, Some(10)), (vec![(folder, 0), (a, 1), (b, 1)], vec![a, b]));
+    }
 
     #[test]
     fn status_and_search_keep_only_matching_items_and_their_folder_ancestors() {
