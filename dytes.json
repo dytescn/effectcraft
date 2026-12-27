@@ -9,17 +9,20 @@
   "license": "MIT OR Apache-2.0",
   "name": "effectcraft",
   "platform-exports": {
-    "linux": {
+    "windows_x64": {
+      "./target/release/effectcraft.exe": "effectcraft.exe"
+    },
+    "linux_x64": {
       "./target/release/effectcraft": "effectcraft.bin"
     },
-    "macos": {
+    "linux_arm64": {
+      "./target/release/effectcraft": "effectcraft.arm"
+    },
+    "macos_x64": {
       "./target/release/effectcraft": "effectcraft.app"
     },
-    "windows": {
-      "./target/release/effectcraft.exe": {
-        "file": "effectcraft.exe",
-        "sha256": "cea171e53db4873d3efaca4b41dafacda5da197e490ecd6c895dacd9996ccada"
-      }
+    "macos_arm64": {
+      "./target/release/effectcraft": "effectcraft.app"
     }
   },
   "type": "design_soft",
